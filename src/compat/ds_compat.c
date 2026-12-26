@@ -121,8 +121,6 @@ int ds_compat_bind(const struct ds_compat_sym *tab, unsigned int count)
 
 static typeof(&vmap) ds_compat_vmap_fn;
 static typeof(&vunmap) ds_compat_vunmap_fn;
-static long (*ds_compat_nofault_write_fn)(void *dst, const void *src,
-					  size_t size);
 static bool ds_compat_rodata_probed;
 
 static void ds_compat_rodata_resolve(void)
@@ -131,9 +129,6 @@ static void ds_compat_rodata_resolve(void)
 		return;
 	ds_compat_vmap_fn = (typeof(&vmap))ds_compat_sym("vmap");
 	ds_compat_vunmap_fn = (typeof(&vunmap))ds_compat_sym("vunmap");
-	ds_compat_nofault_write_fn =
-		(typeof(ds_compat_nofault_write_fn))ds_compat_sym(
-			"copy_to_kernel_nofault");
 	smp_wmb();
 	WRITE_ONCE(ds_compat_rodata_probed, true);
 }
@@ -154,14 +149,6 @@ static __nocfi noinline void ds_compat_call_vunmap(const void *addr)
 		ds_compat_vunmap_fn(addr);
 }
 
-static __nocfi noinline long ds_compat_call_nofault_write(void *dst,
-							  const void *src,
-							  size_t size)
-{
-	if (!ds_compat_nofault_write_fn)
-		return -EOPNOTSUPP;
-	return ds_compat_nofault_write_fn(dst, src, size);
-}
 
 int ds_compat_rodata_map(void *dst, size_t len, struct ds_compat_rodata_map *m)
 {
@@ -223,39 +210,11 @@ void ds_compat_rodata_unmap(struct ds_compat_rodata_map *m)
 int ds_compat_write(void *dst, unsigned long val)
 {
 	/*
-	 * Private vmap writable alias first (zero patch_lock contention, single
-	 * atomic 64-bit store), falling back to HooKern's kernel and library
-	 * fixmap slots.
+	 * one entry for data writes: the kernel fixmap slot first then the library
+	 * slot and the caller hears about it when neither lands
 	 */
 	struct hk_write w = { .nofault = true, .verify = true };
 	int ret;
-
-	if (!dst)
-		return -EINVAL;
-
-	if (IS_ALIGNED((unsigned long)dst, sizeof(val))) {
-		struct ds_compat_rodata_map m;
-
-		ret = ds_compat_rodata_map(dst, sizeof(val), &m);
-		if (!ret) {
-			long wret;
-
-			ds_compat_rodata_resolve();
-			if (ds_compat_nofault_write_fn)
-				wret = ds_compat_call_nofault_write(
-					m.writable, &val, sizeof(val));
-			else {
-				WRITE_ONCE(*(unsigned long *)m.writable, val);
-				wret = 0;
-			}
-			dsb(ish);
-			if (!wret && READ_ONCE(*(unsigned long *)dst) == val) {
-				ds_compat_rodata_unmap(&m);
-				return 0;
-			}
-			ds_compat_rodata_unmap(&m);
-		}
-	}
 
 	w.slot = HK_SLOT_KERNEL;
 	ret = hk_write_run(dst, &val, sizeof(val), &w);
